@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 import litellm
 from litellm.proxy import proxy_server
 from litellm.proxy._types import (
+    UI_TEAM_ID,
     LiteLLM_MCPServerTable,
     LiteLLM_ObjectPermissionTable,
     LitellmUserRoles,
@@ -475,3 +476,82 @@ def test_a_role_adds_to_a_server_the_caller_already_reaches(monkeypatch: pytest.
 def test_an_empty_filter_is_no_filter() -> None:
     status, servers = _get(_caller(Permission.MCP_SERVER_READ), "/v1/mcp/server?team_id=")
     assert (status, {server["server_id"] for server in servers}) == (200, {BUILT_IN, "other"})
+
+
+class NoLoggedCalls:
+    """The read target of the tool call log, holding no calls."""
+
+    def tx(self, **_limits: object) -> "NoLoggedCalls":
+        return self
+
+    async def __aenter__(self) -> "NoLoggedCalls":
+        return self
+
+    async def __aexit__(self, *_error: object) -> None:
+        return None
+
+    async def execute_raw(self, *_query: object) -> int:
+        return 0
+
+    async def query_raw(self, *_query: object) -> list[object]:
+        return []
+
+
+LOGS: Final = "/v1/mcp/logs?start_date=2026-01-01T00:00:00Z&end_date=2026-01-02T00:00:00Z"
+LIMITED: Final = {"allowed_routes": ["/v1/mcp"]}
+
+
+def _key(*permissions: Permission, **fields: object) -> UserAPIKeyAuth:
+    """A caller signed in with a virtual key, as auth marks it after construction."""
+    return _caller(*permissions, **fields).model_copy(update={"via_virtual_key": True})
+
+
+def _impersonating(*permissions: Permission, **fields: object) -> UserAPIKeyAuth:
+    return _key(*permissions, **fields).model_copy(update={"impersonated_by": "admin"})
+
+
+def test_a_limited_key_with_its_own_role_gets_the_roles_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(global_mcp_server_manager.registry["other"], "allow_all_keys", True)
+    own: Final = _key(Permission.MCP_SERVER_READ, **LIMITED)
+    unlimited: Final = _key(Permission.MCP_SERVER_READ)
+
+    assert _get(own, TOOLS)[0] == 200
+    assert _get(own, "/v1/mcp/server") == _get(unlimited, "/v1/mcp/server")
+    assert _get(own, "/v1/mcp/server/other")[1]["mcp_info"] == _get(unlimited, "/v1/mcp/server/other")[1]["mcp_info"]
+    plain: Final = _get(_key(**LIMITED), "/v1/mcp/server/other")[1]
+    assert _get(own, "/v1/mcp/server/other")[1]["mcp_info"] != plain["mcp_info"]
+
+
+def test_a_limited_key_with_its_own_role_reads_tool_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(read_db=NoLoggedCalls()))
+
+    assert _get(_key(Permission.MCP_LOGS_READ, **LIMITED), LOGS) == (200, {"calls": [], "next_cursor": None})
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        _caller(Permission.MCP_LOGS_READ, **LIMITED),
+        _key(Permission.MCP_LOGS_READ, team_id=UI_TEAM_ID, **LIMITED),
+        _impersonating(Permission.MCP_LOGS_READ, **LIMITED),
+        _key(Permission.MCP_SERVER_READ, **LIMITED),
+        _key(**LIMITED),
+        _key(user_role=LitellmUserRoles.PROXY_ADMIN, **LIMITED),
+    ],
+    ids=["person", "dashboard-session", "impersonation-key", "other-permission", "plain-key", "admins-limited-key"],
+)
+def test_nobody_elses_limited_key_reads_tool_calls(caller: UserAPIKeyAuth) -> None:
+    assert _get(caller, LOGS) == (403, {"detail": {"error": "Restricted keys cannot read MCP tool calls."}})
+
+
+@pytest.mark.parametrize(
+    "person",
+    [
+        _key(Permission.MCP_SERVER_READ, team_id=UI_TEAM_ID, **LIMITED),
+        _impersonating(Permission.MCP_SERVER_READ, **LIMITED),
+    ],
+    ids=["dashboard-session", "impersonation-key"],
+)
+def test_a_persons_limited_virtual_key_keeps_the_discovery_view(person: UserAPIKeyAuth) -> None:
+    assert _get(person, TOOLS) == (403, {"detail": {"error": "Restricted keys cannot list management tools."}})
+    assert [server["server_id"] for server in _get(person, "/v1/mcp/server")[1]] == [BUILT_IN]

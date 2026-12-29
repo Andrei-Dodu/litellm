@@ -81,6 +81,7 @@ from litellm.proxy.management_endpoints.sso.id_jag_assertion_capture import (
 from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
+    role_author,
 )
 from litellm.proxy.mcp_server.role_toolsets import check_role_toolset, servers_open_to_roles
 from litellm.proxy.mcp_server.role_view import server_shown, servers_shown, submission_shown
@@ -161,6 +162,7 @@ if MCP_AVAILABLE:
             return _ToolNameValidationResult()
 
     from litellm.proxy._types import (
+        UI_TEAM_ID,
         AdminNewMCPServerRequest,
         LiteLLM_MCPServerTable,
         LiteLLM_ObjectPermissionTable,
@@ -840,6 +842,11 @@ if MCP_AVAILABLE:
 
         allowed_routes: Final = getattr(user_api_key_dict, "allowed_routes", None)
         return isinstance(allowed_routes, list) and len(allowed_routes) > 0
+
+    def _own_role_opens(caller: UserAPIKeyAuth, permission: Permission) -> bool:
+        """Whether a key's own role grants this. A dashboard or impersonation key carries its person's roles."""
+        own_key: Final = caller.via_virtual_key and caller.team_id != UI_TEAM_ID and caller.impersonated_by is None
+        return own_key and permission in held(caller)
 
     def _sanitize_mcp_server_for_non_admin(
         mcp_server: LiteLLM_MCPServerTable,
@@ -1560,7 +1567,7 @@ if MCP_AVAILABLE:
                         server.has_user_credential = server.server_id in cred_set
 
         # Virtual keys only get a sanitized discovery view.
-        if is_restricted_virtual_key:
+        if is_restricted_virtual_key and not _own_role_opens(user_api_key_dict, Permission.MCP_SERVER_READ):
             return _sanitize_mcp_server_list_for_virtual_key(redacted_mcp_servers)
 
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
@@ -2197,7 +2204,9 @@ if MCP_AVAILABLE:
         filters: Annotated[ToolCallFilters, Query()],
         user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
     ) -> ToolCallPage:
-        if _is_restricted_virtual_key_request(user_api_key_dict):
+        if _is_restricted_virtual_key_request(user_api_key_dict) and not _own_role_opens(
+            user_api_key_dict, Permission.MCP_LOGS_READ
+        ):
             raise HTTPException(status_code=403, detail={"error": "Restricted keys cannot read MCP tool calls."})
         if not (user_api_key_has_admin_view(user_api_key_dict) or may(user_api_key_dict, Permission.MCP_LOGS_READ)):
             raise HTTPException(
@@ -2245,7 +2254,9 @@ if MCP_AVAILABLE:
             bool, Query(description="Also return the tools the server's allowlist turns off.")
         ] = False,
     ) -> ServerToolsResponse:
-        if _is_restricted_virtual_key_request(user_api_key_dict):
+        if _is_restricted_virtual_key_request(user_api_key_dict) and not _own_role_opens(
+            user_api_key_dict, Permission.MCP_SERVER_READ
+        ):
             raise HTTPException(status_code=403, detail={"error": "Restricted keys cannot list management tools."})
         is_view_only: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY
         if not (is_view_only or may(user_api_key_dict, Permission.MCP_SERVER_READ)):
@@ -2337,7 +2348,7 @@ if MCP_AVAILABLE:
         checked: Final = mcp_server.model_copy(update=await _health_now(server_id, include_reachability))
 
         redacted: Final = _redact_mcp_credentials(checked)
-        if is_restricted_virtual_key:
+        if is_restricted_virtual_key and not _own_role_opens(user_api_key_dict, Permission.MCP_SERVER_READ):
             return _sanitize_mcp_server_for_virtual_key(redacted)
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
@@ -2427,7 +2438,7 @@ if MCP_AVAILABLE:
             new_mcp_server: Final = await create_mcp_server_if_identifier_free(
                 prisma_client,
                 payload,
-                touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
                 audit=audit_mcp_server("created", user_api_key_dict, litellm_changed_by, accounts),
                 accounts=accounts,
             )
@@ -2551,7 +2562,7 @@ if MCP_AVAILABLE:
                 created: Final = await create_mcp_server_if_identifier_free(
                     prisma_client,
                     conversion.request,
-                    touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+                    touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
                     audit=audit_mcp_server("created", user_api_key_dict),
                 )
             except Exception as e:  # noqa: BLE001  # any create failure must become a per-entry error, not a 500
@@ -3871,7 +3882,7 @@ if MCP_AVAILABLE:
         mcp_server_record_updated: Final = await update_mcp_server(
             prisma_client,
             payload,
-            touched_by=user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
+            touched_by=role_author(user_api_key_dict) or user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME,
             fields_set=payload_fields_set,
             stamp_oauth_urls=by_role is None and (url_fields_updated or "mcp_info" in payload_fields_set),
             expected_updated_at=by_role.stored.updated_at if by_role else None,
@@ -4142,7 +4153,7 @@ if MCP_AVAILABLE:
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
                 user_api_key_dict=user_api_key_dict,
-                litellm_proxy_admin_name=LITELLM_PROXY_ADMIN_NAME,
+                litellm_proxy_admin_name=role_author(user_api_key_dict) or LITELLM_PROXY_ADMIN_NAME,
             )
             or LITELLM_PROXY_ADMIN_NAME
         )
@@ -4242,7 +4253,7 @@ if MCP_AVAILABLE:
             get_audit_log_changed_by(
                 litellm_changed_by=litellm_changed_by,
                 user_api_key_dict=user_api_key_dict,
-                litellm_proxy_admin_name=LITELLM_PROXY_ADMIN_NAME,
+                litellm_proxy_admin_name=role_author(user_api_key_dict) or LITELLM_PROXY_ADMIN_NAME,
             )
             or LITELLM_PROXY_ADMIN_NAME
         )
