@@ -3,9 +3,10 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, TypeAlias
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, StrictInt, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PrivateAttr, StrictInt, field_validator
 from typing_extensions import ReadOnly, Required, TypedDict
 
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.llms.base import LiteLLMBaseModel, LiteLLMPydanticObjectBase
 from litellm.types.proxy.agent_identity import (
     AgentExecutionMode,
@@ -180,6 +181,12 @@ class AgentObjectPermission(TypedDict, total=False):
     agents: list[str] | None
 
 
+def _refuse_account_map(permission: object) -> object:
+    if (as_str_mapping(permission) or {}).get("mcp_auth_profiles") is not None:
+        raise ValueError("mcp_auth_profiles can only be set on keys")
+    return permission
+
+
 class AgentKillSwitchBearerAuth(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -255,7 +262,7 @@ class AgentConfig(TypedDict, total=False):
     agent_name: Required[str]
     agent_card_params: ReadOnly[AgentCard]
     litellm_params: dict[str, object]  # allow for any future litellm params
-    object_permission: AgentObjectPermission
+    object_permission: Annotated[AgentObjectPermission, BeforeValidator(_refuse_account_map)]
     tpm_limit: int | None
     rpm_limit: int | None
     session_tpm_limit: int | None
@@ -273,7 +280,7 @@ class PatchAgentRequest(TypedDict, total=False):
     agent_name: str
     agent_card_params: AgentCard
     litellm_params: dict[str, object]
-    object_permission: AgentObjectPermission
+    object_permission: Annotated[AgentObjectPermission, BeforeValidator(_refuse_account_map)]
     tpm_limit: int | None
     rpm_limit: int | None
     session_tpm_limit: int | None
